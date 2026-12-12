@@ -1,5 +1,13 @@
 import * as THREE from 'three'
 
+import {
+  createContactShadowPlane,
+  createPbrMaterialForFinish,
+  findStyleVariant,
+  type FurnitureStyleVariant,
+  type MaterialFinish,
+} from './realisticFurnitureCatalog.ts'
+
 export type RoomObjectAssetCategory =
   | 'bed'
   | 'desk'
@@ -168,6 +176,7 @@ export type RoomObjectAssetId = (typeof roomObjectAssetCatalog)[number]['assetId
 export type RoomObjectAssetBuildOptions = {
   assetId?: string | null
   category?: string | null
+  styleVariantId?: string | null
   dimensions?: Partial<RoomObjectAssetDimensions>
 }
 
@@ -281,29 +290,53 @@ export function buildRoomObjectAssetForCategory(
 }
 
 export function createRoomObjectAssetGroup(options: RoomObjectAssetBuildOptions): THREE.Group {
-  return buildRoomObjectAssetFromMetadata(resolveRoomObjectAsset(options), options.dimensions)
+  return buildRoomObjectAssetFromMetadata(
+    resolveRoomObjectAsset(options),
+    options.dimensions,
+    options.styleVariantId,
+  )
 }
 
 export function buildRoomObjectAssetFromMetadata(
   metadata: RoomObjectAssetMetadata,
   dimensions?: Partial<RoomObjectAssetDimensions>,
+  styleVariantId?: string | null,
 ): THREE.Group {
+  const styleVariant = findStyleVariant(styleVariantId)
+  const effectiveMetadata: RoomObjectAssetMetadata = styleVariant
+    ? {
+        ...metadata,
+        color: styleVariant.primaryColor,
+      }
+    : metadata
   const normalizedDimensions = normalizeRoomObjectAssetDimensions(
     dimensions,
-    metadata.defaultDimensions,
+    effectiveMetadata.defaultDimensions,
   )
   const group = new THREE.Group()
-  group.name = metadata.assetId
+  group.name = effectiveMetadata.assetId
   group.userData = {
-    roomForgeAssetId: metadata.assetId,
-    roomForgeCategory: metadata.category,
-    roomForgeObjectType: metadata.objectType,
+    roomForgeAssetId: effectiveMetadata.assetId,
+    roomForgeCategory: effectiveMetadata.category,
+    roomForgeObjectType: effectiveMetadata.objectType,
+    ...(styleVariant ? { roomForgeStyleVariantId: styleVariant.variantId } : {}),
     dimensionsMeters: { ...normalizedDimensions },
   }
 
-  roomObjectAssetBuilders[metadata.category](group, normalizedDimensions, metadata)
+  activeStyleVariant = styleVariant ?? null
+  try {
+    roomObjectAssetBuilders[effectiveMetadata.category](group, normalizedDimensions, effectiveMetadata)
+  } finally {
+    activeStyleVariant = null
+  }
+
+  if (effectiveMetadata.objectType === 'furniture') {
+    group.add(createContactShadowPlane(normalizedDimensions.x, normalizedDimensions.z))
+  }
   return group
 }
+
+let activeStyleVariant: FurnitureStyleVariant | null = null
 
 function buildBedAsset(
   group: THREE.Group,
@@ -966,19 +999,69 @@ function addFourLegs(
     width: number
   },
 ): void {
+  const legColor = activeStyleVariant?.accentColor ?? options.color
   const xOffset = Math.max(0, dimensions.x / 2 - options.insetX)
   const zOffset = Math.max(0, dimensions.z / 2 - options.insetZ)
-  const legSize = {
-    x: options.width,
-    y: options.height,
-    z: options.width,
-  }
+  const radiusTop = Math.max(0.016, options.width * 0.56)
+  const radiusBottom = Math.max(0.011, options.width * 0.36)
   const y = options.height / 2
 
-  addBox(group, `${prefix}.front-left-leg`, legSize, { x: -xOffset, y, z: zOffset }, options.color)
-  addBox(group, `${prefix}.front-right-leg`, legSize, { x: xOffset, y, z: zOffset }, options.color)
-  addBox(group, `${prefix}.back-left-leg`, legSize, { x: -xOffset, y, z: -zOffset }, options.color)
-  addBox(group, `${prefix}.back-right-leg`, legSize, { x: xOffset, y, z: -zOffset }, options.color)
+  addTaperedCylinder(
+    group,
+    `${prefix}.front-left-leg`,
+    radiusTop,
+    radiusBottom,
+    options.height,
+    { x: -xOffset, y, z: zOffset },
+    legColor,
+  )
+  addTaperedCylinder(
+    group,
+    `${prefix}.front-right-leg`,
+    radiusTop,
+    radiusBottom,
+    options.height,
+    { x: xOffset, y, z: zOffset },
+    legColor,
+  )
+  addTaperedCylinder(
+    group,
+    `${prefix}.back-left-leg`,
+    radiusTop,
+    radiusBottom,
+    options.height,
+    { x: -xOffset, y, z: -zOffset },
+    legColor,
+  )
+  addTaperedCylinder(
+    group,
+    `${prefix}.back-right-leg`,
+    radiusTop,
+    radiusBottom,
+    options.height,
+    { x: xOffset, y, z: -zOffset },
+    legColor,
+  )
+}
+
+function addTaperedCylinder(
+  group: THREE.Group,
+  name: string,
+  radiusTop: number,
+  radiusBottom: number,
+  height: number,
+  center: RoomObjectAssetDimensions,
+  color: string,
+): THREE.Mesh {
+  const geometry = new THREE.CylinderGeometry(radiusTop, radiusBottom, positiveDimension(height, 0.05), 12)
+  const finish: MaterialFinish = activeStyleVariant?.materialFinish === 'oak' ? 'oak' : 'steel'
+  const mesh = new THREE.Mesh(geometry, materialFor(color, 1, finish))
+  mesh.name = name
+  mesh.position.set(center.x, center.y, center.z)
+  mesh.castShadow = true
+  mesh.receiveShadow = true
+  group.add(mesh)
+  return mesh
 }
 
 function addBox(
@@ -994,9 +1077,14 @@ function addBox(
     positiveDimension(size.y, minimumDimensionMeters),
     positiveDimension(size.z, minimumDimensionMeters),
   )
-  const mesh = new THREE.Mesh(geometry, materialFor(color, opacity))
+  const finish = activeStyleVariant && activeStyleVariant.primaryColor === color
+    ? activeStyleVariant.materialFinish
+    : undefined
+  const mesh = new THREE.Mesh(geometry, materialFor(color, opacity, finish))
   mesh.name = name
   mesh.position.set(center.x, center.y, center.z)
+  mesh.castShadow = opacity >= 1
+  mesh.receiveShadow = true
   group.add(mesh)
   return mesh
 }
@@ -1008,17 +1096,28 @@ function addSphere(
   center: RoomObjectAssetDimensions,
   color: string,
 ): THREE.Mesh {
-  const geometry = new THREE.SphereGeometry(positiveDimension(radius, 0.025), 10, 8)
+  const geometry = new THREE.SphereGeometry(positiveDimension(radius, 0.025), 12, 10)
   const mesh = new THREE.Mesh(geometry, materialFor(color))
   mesh.name = name
   mesh.position.set(center.x, center.y, center.z)
+  mesh.castShadow = true
+  mesh.receiveShadow = true
   group.add(mesh)
   return mesh
 }
 
-function materialFor(color: string, opacity = 1): THREE.MeshBasicMaterial {
-  return new THREE.MeshBasicMaterial({
+function materialFor(
+  color: string,
+  opacity = 1,
+  finish?: MaterialFinish,
+): THREE.MeshStandardMaterial {
+  if (finish && opacity >= 1) {
+    return createPbrMaterialForFinish(finish, color)
+  }
+  return new THREE.MeshStandardMaterial({
     color: new THREE.Color(color),
+    roughness: 0.62,
+    metalness: 0.08,
     transparent: opacity < 1,
     opacity,
     depthWrite: opacity >= 1,

@@ -1,7 +1,8 @@
-import { AlertTriangle, ArrowRight, Check, RotateCcw, X } from 'lucide-react'
-import { useMemo, useState } from 'react'
+import { AlertTriangle, ArrowRight, Check, RotateCcw, Sparkles, X } from 'lucide-react'
+import { useEffect, useMemo, useState } from 'react'
 import { Link, useParams, useSearchParams } from 'react-router-dom'
 
+import { defaultSplatCalibrationTransform } from '../../../../packages/spatialContracts.ts'
 import { ProductShell } from '../../components/shell/ProductShell'
 import { StatePanel } from '../../components/ui/StatePanel'
 import { demoProjectId, routes } from '../../lib/routes'
@@ -11,6 +12,12 @@ import { useLatestSceneUnderstandingResultPayload } from '../editor/editorSceneU
 import { useEditorSourceImagePayload } from '../editor/editorSourceImages'
 import { reconstructionSteps, type ReconstructionStep } from '../projects/projectData'
 import { useProject } from '../projects/projectRepository'
+import {
+  fetchGpu3dgsJobStatus,
+  saveLocalProjectSplatScene,
+  saveProjectSplatSceneToFirestore,
+  type GpuReconstructionJobStatus,
+} from './gpuWorkerClient'
 import {
   openCvConversionStageOrder,
   useOpenCvConversionWorker,
@@ -26,7 +33,64 @@ export function ReconstructionStatusPage() {
   const [showLogs, setShowLogs] = useState(false)
   const requestedConversion = searchParams.get('convert') === '1'
   const requestedJobId = searchParams.get('job')
+  const requestedMode = searchParams.get('mode')
   const forceConversion = searchParams.get('rerun') === '1'
+  const is3dgsJob = requestedMode === '3dgs' && Boolean(requestedJobId)
+  const [gpuJob, setGpuJob] = useState<GpuReconstructionJobStatus | null>(null)
+  const [gpuPollError, setGpuPollError] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!is3dgsJob || !requestedJobId || !project) {
+      return undefined
+    }
+    let active = true
+    let timerId: number | undefined
+
+    const poll = async () => {
+      try {
+        const nextStatus = await fetchGpu3dgsJobStatus(requestedJobId)
+        if (!active) return
+        setGpuJob(nextStatus)
+        setGpuPollError(null)
+        if (nextStatus.status === 'succeeded' && nextStatus.splat_asset_url) {
+          const scene = {
+            splatAssetUrl: nextStatus.splat_asset_url,
+            ...(nextStatus.shell_splat_asset_url
+              ? { shellSplatAssetUrl: nextStatus.shell_splat_asset_url }
+              : {}),
+            splatFormat: nextStatus.splat_format ?? 'ply',
+            reconstructionMode: 'splat_immersive' as const,
+            splatCalibrationTransform: defaultSplatCalibrationTransform(),
+          }
+          if (auth.status === 'signed-in' && auth.isConfigured) {
+            void saveProjectSplatSceneToFirestore({
+              projectId: project.id,
+              ownerUid: auth.user.uid,
+              scene,
+            }).catch(() => saveLocalProjectSplatScene(project.id, scene))
+          } else {
+            saveLocalProjectSplatScene(project.id, scene)
+          }
+          return
+        }
+        if (nextStatus.status !== 'failed' && nextStatus.status !== 'cancelled') {
+          timerId = window.setTimeout(() => void poll(), 1000)
+        }
+      } catch (err) {
+        if (!active) return
+        setGpuPollError(err instanceof Error ? err.message : String(err))
+        timerId = window.setTimeout(() => void poll(), 2000)
+      }
+    }
+
+    void poll()
+    return () => {
+      active = false
+      if (timerId !== undefined) {
+        window.clearTimeout(timerId)
+      }
+    }
+  }, [auth, is3dgsJob, project, requestedJobId])
   const conversionProject = useMemo(
     () =>
       project && requestedConversion && requestedJobId
@@ -67,6 +131,18 @@ export function ReconstructionStatusPage() {
         title="Project not found"
         body={error ?? 'The requested project does not exist or your account does not have access.'}
         action={<Link className="rf-btn rf-btn--primary" to={routes.projects}>Back to projects</Link>}
+      />
+    )
+  }
+
+  if (is3dgsJob) {
+    return (
+      <Gpu3dgsStatusView
+        project={project}
+        job={gpuJob}
+        pollError={gpuPollError}
+        showLogs={showLogs}
+        onToggleLogs={() => setShowLogs((open) => !open)}
       />
     )
   }
@@ -529,4 +605,108 @@ function stepsFor(
   }
 
   return reconstructionSteps
+}
+
+function Gpu3dgsStatusView({
+  project,
+  job,
+  pollError,
+  showLogs,
+  onToggleLogs,
+}: {
+  project: NonNullable<ReturnType<typeof useProject>['project']>
+  job: GpuReconstructionJobStatus | null
+  pollError: string | null
+  showLogs: boolean
+  onToggleLogs: () => void
+}) {
+  const stageOrder: Array<{ key: string; label: string }> = [
+    { key: 'extracting_frames', label: 'Extracting Frames' },
+    { key: 'colmap_sfm', label: 'Camera Pose SfM' },
+    { key: 'training_splatfacto', label: 'Training 3D Splats' },
+    { key: 'pruning_outliers', label: 'Needs Review / Pruning' },
+  ]
+  const currentStage = job?.stage ?? 'queued'
+  const currentIndex = stageOrder.findIndex((s) => s.key === currentStage)
+  const isSucceeded = job?.status === 'succeeded'
+  const isReviewRequired = job?.status === 'review_required'
+  const isFailed = job?.status === 'failed'
+  const progress = Math.round(job?.progress_percent ?? 4)
+
+  return (
+    <ProductShell active="status" project={project}>
+      <header className="page-head">
+        <div>
+          <h1>3DGS Room Reconstruction</h1>
+          <p>Local RTX 4050 Gaussian Splatting pipeline for photorealistic walkthrough.</p>
+        </div>
+        <button className="rf-btn" type="button" onClick={onToggleLogs}>
+          {showLogs ? 'Hide GPU logs' : 'Show GPU logs'}
+        </button>
+      </header>
+
+      <section className={`status-hero ${isSucceeded ? 'status-hero--success' : isFailed ? 'status-hero--danger' : 'status-hero--accent'}`}>
+        <span className={`status-hero-icon ${!isSucceeded && !isFailed ? 'is-spinning' : ''}`}>
+          {isSucceeded ? <Sparkles size={24} /> : isFailed ? <AlertTriangle size={24} /> : <RotateCcw size={24} />}
+        </span>
+        <div>
+          <h2>
+            {isSucceeded
+              ? '3DGS Room Scan Ready'
+              : isReviewRequired
+                ? 'Needs review'
+                : isFailed
+                  ? '3DGS Scan Failed'
+                  : `${currentStage.replace(/_/g, ' ')} · ${progress}%`}
+          </h2>
+          <p>
+            {job?.error_message ??
+              pollError ??
+              (isSucceeded
+                ? `${job?.pruned_gaussian_count ?? 0} Gaussians ready (${job?.removed_outlier_count ?? 0} outliers pruned). Open editor to calibrate & walk through.`
+                : `Iteration ${job?.current_iteration ?? 0} / ${job?.total_iterations ?? 15000}${job?.eta_seconds != null ? ` · ETA ~${job.eta_seconds} s` : ''}`)}
+          </p>
+        </div>
+        {(isSucceeded || isReviewRequired) && (
+          <Link className="rf-btn rf-btn--primary" to={routes.editor(project.id)}>
+            Enter 3DGS Walkthrough
+            <ArrowRight size={15} />
+          </Link>
+        )}
+        <span className="hero-progress"><span style={{ width: `${progress}%` }} /></span>
+      </section>
+
+      <section className="status-grid">
+        <article className="summary-card status-steps-card">
+          <h2>3DGS Pipeline Stages</h2>
+          <ul className="status-steps">
+            {stageOrder.map((step, idx) => {
+              const state: ReconstructionStep['state'] = isSucceeded
+                ? 'done'
+                : isFailed && idx === Math.max(currentIndex, 0)
+                  ? 'failed'
+                  : idx < currentIndex
+                    ? 'done'
+                    : idx === currentIndex
+                      ? 'active'
+                      : 'pending'
+              return <StatusStepRow key={step.key} step={{ label: step.label, state }} />
+            })}
+          </ul>
+        </article>
+        <aside className="status-side-column">
+          {showLogs && (
+            <article className="summary-card" id="logs">
+              <h2>GPU Worker Logs</h2>
+              <ul className="reconstruction-log">
+                {(job?.logs ?? ['Waiting for GPU worker response...']).map((line, i) => (
+                  <li key={i}><span>{line}</span></li>
+                ))}
+              </ul>
+            </article>
+          )}
+        </aside>
+      </section>
+    </ProductShell>
+  )
 }

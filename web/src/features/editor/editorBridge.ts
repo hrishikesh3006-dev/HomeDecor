@@ -1,3 +1,10 @@
+import {
+  assertCamelCaseBridgePayload,
+  defaultSplatCalibrationTransform,
+  type ReconstructionMode,
+  type SegmentedSplatObject,
+  type SplatCalibrationTransform,
+} from '../../../../packages/spatialContracts.ts'
 import type { WorkspaceProject } from '../projects/projectData'
 import type { ProjectRoomDimensions } from '../projects/projectRepository'
 
@@ -20,6 +27,11 @@ type InitializeMessageOptions = {
   opencvResult?: EditorOpenCvResultBridgePayload
   sceneUnderstandingResult?: EditorSceneUnderstandingResultBridgePayload
   roomDimensions?: ProjectRoomDimensions
+  splatAssetUrl?: string
+  shellSplatAssetUrl?: string
+  reconstructionMode?: ReconstructionMode
+  splatCalibrationTransform?: SplatCalibrationTransform
+  segmentedObjects?: SegmentedSplatObject[]
 }
 
 export type EditorSourceImageBridgePayload = {
@@ -107,6 +119,11 @@ export function createEditorInitializeMessage({
   opencvResult,
   sceneUnderstandingResult,
   roomDimensions,
+  splatAssetUrl,
+  shellSplatAssetUrl,
+  reconstructionMode,
+  splatCalibrationTransform,
+  segmentedObjects,
 }: InitializeMessageOptions): EditorBridgeMessage {
   const metricRoom = roomDimensions ?? {
     roomDimensionsId: 'current',
@@ -119,8 +136,11 @@ export function createEditorInitializeMessage({
   const scenePlacedObjects = sceneUnderstandingResult?.placedObjects ?? []
   const sceneConfirmedObjects = sceneUnderstandingResult?.confirmedObjects ?? []
   const sceneStructuralFixtures = sceneUnderstandingResult?.structuralFixtures ?? []
+  const effectiveMode: ReconstructionMode =
+    reconstructionMode ?? (splatAssetUrl ? 'splat_immersive' : 'box_cad')
+  const effectiveCalibration = splatCalibrationTransform ?? defaultSplatCalibrationTransform()
 
-  return {
+  return serializeEditorBridgeMessage({
     type: 'roomforge.scene.initialize',
     version: EDITOR_BRIDGE_VERSION,
     requestId,
@@ -142,6 +162,11 @@ export function createEditorInitializeMessage({
         modelAssetsPresent: false,
         scoreThreshold: 0.45,
       },
+      ...(splatAssetUrl ? { splatAssetUrl } : {}),
+      ...(shellSplatAssetUrl ? { shellSplatAssetUrl } : {}),
+      reconstructionMode: effectiveMode,
+      splatCalibrationTransform: effectiveCalibration,
+      ...(segmentedObjects && segmentedObjects.length > 0 ? { segmentedObjects } : {}),
       ...(source?.sourceImage ? { sourceImage: source.sourceImage } : {}),
       ...(source?.captureSession ? { captureSession: source.captureSession } : {}),
       ...(opencvResult ? { opencvResult } : {}),
@@ -157,7 +182,12 @@ export function createEditorInitializeMessage({
         sceneId: `${project.id}-editor-scene`,
         coordinateSpace: 'meters',
         unit: 'meters',
-        viewMode: '2d',
+        viewMode: effectiveMode === 'splat_immersive' ? 'walkthrough' : '2d',
+        reconstructionMode: effectiveMode,
+        ...(splatAssetUrl ? { splatAssetUrl } : {}),
+        ...(shellSplatAssetUrl ? { shellSplatAssetUrl } : {}),
+        splatCalibrationTransform: effectiveCalibration,
+        ...(segmentedObjects && segmentedObjects.length > 0 ? { segmentedObjects } : {}),
         room: {
           objectId: 'room-shell',
           label: project.name,
@@ -186,7 +216,12 @@ export function createEditorInitializeMessage({
         ...(sceneUnderstandingResult ? { sceneUnderstandingResult } : {}),
       },
     },
-  }
+  })
+}
+
+export function serializeEditorBridgeMessage(message: EditorBridgeMessage): EditorBridgeMessage {
+  assertCamelCaseBridgePayload(message.payload, 'editorBridge.payload')
+  return message
 }
 
 export function isEditorBridgeMessage(value: unknown): value is EditorBridgeMessage {

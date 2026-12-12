@@ -619,6 +619,53 @@ service cloud.firestore {
       return boundaryType in ['rectangle', 'simple_polygon'];
     }
 
+    function splatSceneKeys() {
+      return [
+        'scene_id',
+        'project_id',
+        'owner_uid',
+        'splat_asset_url',
+        'shell_splat_asset_url',
+        'splat_format',
+        'reconstruction_mode',
+        'splat_calibration_transform',
+        'segmented_objects',
+        'capture_video_url',
+        'quality_status',
+        'quality_reason',
+        'created_at',
+        'updated_at',
+        'schema_version'
+      ];
+    }
+
+    function validSplatCalibrationTransform(transform) {
+      return transform is map
+        && transform.coordinate_space == 'meters'
+        && transform.source_coordinate_space == 'colmap_raw'
+        && isNumber(transform.scale)
+        && transform.scale > 0
+        && isNumber(transform.floor_offset_y)
+        && transform.rotation_euler is map
+        && isNumber(transform.rotation_euler.x)
+        && isNumber(transform.rotation_euler.y)
+        && isNumber(transform.rotation_euler.z)
+        && transform.confirmed_by_user is bool;
+    }
+
+    function validSplatSceneWrite(projectId, sceneId) {
+      return ownsProject(projectId)
+        && request.resource.data.keys().hasOnly(splatSceneKeys())
+        && request.resource.data.scene_id == sceneId
+        && request.resource.data.project_id == projectId
+        && request.resource.data.owner_uid == request.auth.uid
+        && request.resource.data.splat_asset_url is string
+        && request.resource.data.splat_asset_url.size() > 0
+        && request.resource.data.reconstruction_mode in ['box_cad', 'splat_immersive', 'hybrid_overlay']
+        && validSplatCalibrationTransform(request.resource.data.splat_calibration_transform)
+        && request.resource.data.schema_version == 1;
+    }
+
     function validProjectReconstructionState(data) {
       return (
           (!data.keys().hasAny(['latest_job_id']) || data.latest_job_id == null)
@@ -1923,6 +1970,12 @@ service cloud.firestore {
       allow update: if validLayoutUpdate(projectId, layoutId);
       allow delete: if ownsProject(projectId)
         && resource.data.owner_uid == request.auth.uid;
+    }
+
+    match /projects/{projectId}/splat_scenes/{sceneId} {
+      allow get, list: if ownsProject(projectId) || isAdmin();
+      allow create, update: if validSplatSceneWrite(projectId, sceneId);
+      allow delete: if false;
     }
 
     match /projects/{projectId}/admin_actions/{actionId} {

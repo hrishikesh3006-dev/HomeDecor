@@ -32,6 +32,10 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
 
+import {
+  type ReconstructionMode,
+  type SplatScenePayload,
+} from '../../../../packages/spatialContracts.ts'
 import { Brand } from '../../components/shell/Brand'
 import { ThemeToggle } from '../../components/shell/ThemeToggle'
 import { StatePanel } from '../../components/ui/StatePanel'
@@ -40,6 +44,7 @@ import { demoProjectId, routes } from '../../lib/routes'
 import { useAuth } from '../auth/AuthProvider'
 import { pipelineSteps } from '../projects/projectData'
 import { useProject, useProjectRoomDimensions } from '../projects/projectRepository'
+import { loadProjectSplatScene } from '../reconstruction/gpuWorkerClient'
 import {
   EDITOR_BRIDGE_VERSION,
   createEditorInitializeMessage,
@@ -98,7 +103,7 @@ type CvSummary = {
   coverageLabel: string
 }
 
-type ViewModeControl = '2d' | '3d' | 'split'
+type ViewModeControl = '2d' | '3d' | 'split' | 'walkthrough'
 
 type EditorTool = 'select' | 'move' | 'furniture' | 'measure'
 
@@ -252,6 +257,11 @@ export function EditorPage() {
   const [initializeMessage, setInitializeMessage] = useState<EditorBridgeMessage | null>(null)
   const [events, setEvents] = useState<BridgeEventRecord[]>([])
   const [viewMode, setViewMode] = useState<ViewModeControl>('2d')
+  const [reconstructionMode, setReconstructionMode] = useState<ReconstructionMode>('box_cad')
+  const [splatSceneState, setSplatSceneState] = useState<{ status: 'loading' | 'ready'; scene: SplatScenePayload | null }>({
+    status: 'loading',
+    scene: null,
+  })
   const [activeTool, setActiveTool] = useState<EditorTool>('select')
   const [layerState, setLayerState] = useState<LayerState>(initialLayerState)
   const [canvasToggleState, setCanvasToggleState] = useState<CanvasToggleState>(initialCanvasToggleState)
@@ -269,6 +279,28 @@ export function EditorPage() {
   const openCvResultState = useLatestOpenCvResultPayload(project)
   const sceneUnderstandingResultState = useLatestSceneUnderstandingResultPayload(project)
   const roomDimensionsState = useProjectRoomDimensions(project?.id)
+
+  useEffect(() => {
+    if (!project) {
+      setSplatSceneState({ status: 'ready', scene: null })
+      return
+    }
+    let active = true
+    setSplatSceneState({ status: 'loading', scene: null })
+    void loadProjectSplatScene(project.id, auth.isConfigured).then((loaded) => {
+      if (!active) return
+      setSplatSceneState({ status: 'ready', scene: loaded })
+      if (loaded) {
+        setReconstructionMode(loaded.reconstructionMode)
+        if (loaded.reconstructionMode === 'splat_immersive') {
+          setViewMode('walkthrough')
+        }
+      }
+    })
+    return () => {
+      active = false
+    }
+  }, [auth.isConfigured, project])
 
   const standaloneEditorSrc = useMemo(() => editorFrameSrc(projectId), [projectId])
 
@@ -441,6 +473,9 @@ export function EditorPage() {
     if (roomDimensionsState.status === 'loading') {
       return
     }
+    if (splatSceneState.status === 'loading') {
+      return
+    }
 
     const initializeKey = [
       runtimeKey,
@@ -455,6 +490,7 @@ export function EditorPage() {
       roomDimensionsState.dimensions.widthM,
       roomDimensionsState.dimensions.depthM,
       roomDimensionsState.dimensions.heightM,
+      splatSceneState.scene?.splatAssetUrl ?? 'no-splat',
     ].join(':')
     if (lastInitializeKeyRef.current === initializeKey) {
       return
@@ -469,6 +505,15 @@ export function EditorPage() {
       opencvResult: openCvResultState.bridgePayload,
       sceneUnderstandingResult: sceneUnderstandingResultState.bridgePayload,
       roomDimensions: roomDimensionsState.dimensions,
+      ...(splatSceneState.scene
+        ? {
+            splatAssetUrl: splatSceneState.scene.splatAssetUrl,
+            shellSplatAssetUrl: splatSceneState.scene.shellSplatAssetUrl,
+            reconstructionMode: splatSceneState.scene.reconstructionMode,
+            splatCalibrationTransform: splatSceneState.scene.splatCalibrationTransform,
+            segmentedObjects: splatSceneState.scene.segmentedObjects,
+          }
+        : {}),
     })
 
     setBridgeState('initializing')
@@ -483,6 +528,7 @@ export function EditorPage() {
     runtimeReady,
     sceneUnderstandingResultState,
     sourceImageState,
+    splatSceneState,
   ])
 
   useEffect(() => {
@@ -614,7 +660,7 @@ export function EditorPage() {
         <section className="editor-canvas-shell editor-runtime-canvas-shell" aria-label="Editor canvas">
           <div className="editor-toolbar editor-runtime-toolbar">
             <div className="view-segment" aria-label="View mode">
-              {(['2d', '3d', 'split'] as const).map((mode) => (
+              {(['2d', '3d', 'split', 'walkthrough'] as const).map((mode) => (
                 <button
                   className={viewMode === mode ? 'is-active' : ''}
                   disabled={!runtimeReady}
@@ -626,7 +672,30 @@ export function EditorPage() {
                   }}
                 >
                   {mode === 'split' ? <Split size={14} /> : null}
-                  {mode.toUpperCase()}
+                  {mode === 'walkthrough' ? 'WALK' : mode.toUpperCase()}
+                </button>
+              ))}
+            </div>
+
+            <div className="toolbar-rule" />
+
+            <div className="view-segment" aria-label="Reconstruction mode">
+              {([
+                { id: 'box_cad', label: 'CAD' },
+                { id: 'splat_immersive', label: '3DGS' },
+                { id: 'hybrid_overlay', label: 'HYBRID' },
+              ] as const).map((item) => (
+                <button
+                  className={reconstructionMode === item.id ? 'is-active' : ''}
+                  disabled={!runtimeReady}
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    setReconstructionMode(item.id)
+                    sendRuntimeCommand('roomforge.splat.setMode', { reconstructionMode: item.id })
+                  }}
+                >
+                  {item.label}
                 </button>
               ))}
             </div>
@@ -1773,9 +1842,11 @@ function runtimeSummaryFromPayload(payload: Record<string, unknown>): RuntimeSce
   })
   const viewMode = payload.viewMode === '2d'
     ? '2d'
-    : payload.splitViewActive === true
-      ? 'split'
-      : '3d'
+    : payload.viewMode === 'walkthrough'
+      ? 'walkthrough'
+      : payload.splitViewActive === true
+        ? 'split'
+        : '3d'
 
   return {
     viewMode,

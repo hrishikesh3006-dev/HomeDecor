@@ -100,6 +100,7 @@ venv/
 env/
 server/.venv/
 server/venv/
+server/gpu_worker/.conda-3dgs/
 *.egg-info/
 **/*.egg-info/
 

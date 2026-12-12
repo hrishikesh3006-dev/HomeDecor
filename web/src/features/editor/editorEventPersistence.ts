@@ -1,7 +1,9 @@
 import { doc, getDoc, getFirestore, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore'
 
+import type { SplatCalibrationTransform } from '../../../../packages/spatialContracts.ts'
 import { roomForgeFirebaseApp } from '../../firebase/config'
 import type { WorkspaceProject } from '../projects/projectData'
+import { saveLocalProjectSplatScene, saveProjectSplatSceneToFirestore } from '../reconstruction/gpuWorkerClient'
 import type { EditorBridgeMessage, EditorSourceImageBridgePayload } from './editorBridge'
 
 type PersistenceContext = {
@@ -23,6 +25,42 @@ export async function persistEditorBridgeEvent({
 }: PersistenceContext & { message: EditorBridgeMessage }): Promise<EditorEventPersistenceResult> {
   if (!isPersistableEditorEvent(message.type)) {
     return { status: 'ignored', label: 'Event ignored' }
+  }
+
+  if (
+    message.type === 'roomforge.splat.calibration.confirmed' ||
+    message.type === 'roomforge.splat.calibration.updated'
+  ) {
+    const payload = recordValue(message.payload)
+    const splatAssetUrl = stringValue(payload.splatAssetUrl)
+    const calibration = payload.splatCalibrationTransform as SplatCalibrationTransform | undefined
+    if (!splatAssetUrl || !calibration) {
+      return { status: 'skipped', label: 'Splat URL and calibration required' }
+    }
+    const scenePayload = {
+      splatAssetUrl,
+      ...(stringValue(payload.shellSplatAssetUrl)
+        ? { shellSplatAssetUrl: stringValue(payload.shellSplatAssetUrl) }
+        : {}),
+      reconstructionMode: (
+        payload.reconstructionMode === 'splat_immersive' ||
+        payload.reconstructionMode === 'hybrid_overlay' ||
+        payload.reconstructionMode === 'box_cad'
+          ? payload.reconstructionMode
+          : 'splat_immersive'
+      ) as 'box_cad' | 'splat_immersive' | 'hybrid_overlay',
+      splatCalibrationTransform: calibration,
+    }
+    if (!ownerUid) {
+      saveLocalProjectSplatScene(project.id, scenePayload)
+      return { status: 'stored', label: 'Splat calibration saved locally' }
+    }
+    await saveProjectSplatSceneToFirestore({
+      projectId: project.id,
+      ownerUid,
+      scene: scenePayload,
+    })
+    return { status: 'stored', label: 'Splat calibration saved' }
   }
 
   if (!ownerUid) {
@@ -62,7 +100,9 @@ function isPersistableEditorEvent(type: string): boolean {
     type === 'roomforge.opencv.candidatesExtracted' ||
     type === 'roomforge.sceneUnderstanding.candidatesExtracted' ||
     type === 'roomforge.geometry.confirmedChanged' ||
-    type === 'roomforge.layout.saved'
+    type === 'roomforge.layout.saved' ||
+    type === 'roomforge.splat.calibration.confirmed' ||
+    type === 'roomforge.splat.calibration.updated'
   )
 }
 

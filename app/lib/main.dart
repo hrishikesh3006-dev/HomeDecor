@@ -15,6 +15,7 @@ import 'src/firebase/firebase_app_bootstrap.dart';
 import 'src/projects/capture_angle_demos.dart';
 import 'src/projects/guided_capture_session_section.dart';
 import 'src/projects/project_api.dart';
+import 'src/projects/walkthrough_video_capture.dart';
 
 const _ink = Color(0xFFF8F8F5);
 const _muted = Color(0xFFA7ADB0);
@@ -1291,6 +1292,12 @@ class _GuidedCaptureCameraScreenState
   String? _status;
   String? _selectedRoleId;
   bool _busy = false;
+  WalkthroughCaptureMode _captureMode = WalkthroughCaptureMode.photoAngles;
+  bool _isRecordingVideo = false;
+  bool _uploadingVideo = false;
+  int _videoElapsedSeconds = 0;
+  Timer? _videoTimer;
+  XFile? _lastRecordedVideo;
 
   @override
   void initState() {
@@ -1312,6 +1319,7 @@ class _GuidedCaptureCameraScreenState
 
   @override
   void dispose() {
+    _videoTimer?.cancel();
     unawaited(_cameraController?.dispose());
     unawaited(_restoreMobileOrientation());
     super.dispose();
@@ -1493,16 +1501,97 @@ class _GuidedCaptureCameraScreenState
       return;
     }
 
-    if (controller.value.isTakingPicture) return;
+    final activeController = controller;
+    if (activeController.value.isTakingPicture) return;
     await _selectAndStageRoleImage(
       details,
       () async {
-        await controller!.lockCaptureOrientation(_captureScreenOrientation);
-        return controller!.takePicture();
+        await activeController.lockCaptureOrientation(_captureScreenOrientation);
+        return activeController.takePicture();
       },
       sourceLabel: 'capture',
       stagedLabel: 'captured',
     );
+  }
+
+  Future<void> _toggleWalkthroughVideoRecording() async {
+    final controller = _cameraController;
+    if (controller == null || !controller.value.isInitialized) {
+      setState(() => _status = _cameraStatus ?? 'Camera preview is unavailable.');
+      return;
+    }
+
+    if (_isRecordingVideo) {
+      _videoTimer?.cancel();
+      try {
+        final recorded = await controller.stopVideoRecording();
+        if (!mounted) return;
+        setState(() {
+          _isRecordingVideo = false;
+          _lastRecordedVideo = recorded;
+          _status = '3D walkthrough recorded (${_videoElapsedSeconds}s). Tap Send to GPU or export.';
+        });
+      } catch (error) {
+        if (!mounted) return;
+        setState(() {
+          _isRecordingVideo = false;
+          _status = 'Could not stop video recording: $error';
+        });
+      }
+      return;
+    }
+
+    try {
+      await controller.lockCaptureOrientation(_captureScreenOrientation);
+      await controller.startVideoRecording();
+      if (!mounted) return;
+      _videoTimer?.cancel();
+      setState(() {
+        _isRecordingVideo = true;
+        _videoElapsedSeconds = 0;
+        _lastRecordedVideo = null;
+        _status = 'Recording 1080p 3D walkthrough — walk slowly with 75% overlap';
+      });
+      _videoTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (!mounted) return;
+        setState(() => _videoElapsedSeconds += 1);
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _status = 'Could not start video recording: $error');
+    }
+  }
+
+  Future<void> _uploadRecordedWalkthrough(_ProjectDetails details) async {
+    final clip = _lastRecordedVideo;
+    if (clip == null) return;
+    setState(() => _uploadingVideo = true);
+    try {
+      final bytes = await clip.readAsBytes();
+      const workerUrl = String.fromEnvironment(
+        'ROOMFORGE_GPU_WORKER_URL',
+        defaultValue: 'http://127.0.0.1:8000',
+      );
+      final client = WalkthroughVideoUploadClient(workerBaseUrl: workerUrl);
+      final dims = details.dimensions;
+      final res = await client.uploadWalkthroughVideo(
+        projectId: details.project.id,
+        videoBytes: bytes,
+        filename: clip.name.isNotEmpty ? clip.name : 'walkthrough.mp4',
+        roomLengthM: dims?.depthValue ?? 4.2,
+        roomWidthM: dims?.widthValue ?? 3.6,
+        ceilingHeightM: dims?.heightValue ?? 2.7,
+      );
+      if (!mounted) return;
+      setState(() => _status = 'Uploaded to GPU worker (job ${res.jobId})');
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _status = 'GPU worker unreachable — video saved locally at ${clip.path}: $error');
+    } finally {
+      if (mounted) {
+        setState(() => _uploadingVideo = false);
+      }
+    }
   }
 
   @override
@@ -1539,6 +1628,15 @@ class _GuidedCaptureCameraScreenState
               leftRail: _CaptureLeftRail(
                 hasUpload: capturedOrUploadedRequired.isNotEmpty,
                 currentRoleId: activeRole?.id,
+                captureMode: _captureMode,
+                onToggleMode: _isRecordingVideo
+                    ? null
+                    : () => setState(() {
+                          _captureMode =
+                              _captureMode == WalkthroughCaptureMode.photoAngles
+                                  ? WalkthroughCaptureMode.videoWalkthrough
+                                  : WalkthroughCaptureMode.photoAngles;
+                        }),
                 onClose: () =>
                     _popOrGo(context, _projectPath(widget.projectId)),
                 onExample: activeRole == null
@@ -1561,6 +1659,22 @@ class _GuidedCaptureCameraScreenState
                 projectName: projectName,
                 instruction: captureInstruction,
                 busy: _busy,
+                walkthroughOverlay: _captureMode ==
+                        WalkthroughCaptureMode.videoWalkthrough
+                    ? WalkthroughCoverageRing(
+                        tracker: WalkthroughCoverageTracker(
+                          elapsedSeconds: _videoElapsedSeconds,
+                        ),
+                        isRecording: _isRecordingVideo,
+                        hasRecordedClip: _lastRecordedVideo != null,
+                        isUploading: _uploadingVideo,
+                        onToggleRecord: () =>
+                            unawaited(_toggleWalkthroughVideoRecording()),
+                        onUploadLastRecording: details == null
+                            ? null
+                            : () => unawaited(_uploadRecordedWalkthrough(details)),
+                      )
+                    : null,
                 onRetry: () {
                   final previousController = _cameraController;
                   unawaited(previousController?.dispose());
@@ -4518,7 +4632,7 @@ class _RoundIconButton extends StatelessWidget {
 
   final String tooltip;
   final IconData icon;
-  final VoidCallback onPressed;
+  final VoidCallback? onPressed;
 
   @override
   Widget build(BuildContext context) {
@@ -4543,7 +4657,7 @@ class _GlassIconButton extends StatelessWidget {
 
   final String tooltip;
   final IconData icon;
-  final VoidCallback onPressed;
+  final VoidCallback? onPressed;
 
   @override
   Widget build(BuildContext context) {
@@ -4851,6 +4965,8 @@ class _CaptureLeftRail extends StatelessWidget {
   const _CaptureLeftRail({
     required this.hasUpload,
     required this.currentRoleId,
+    required this.captureMode,
+    required this.onToggleMode,
     required this.onClose,
     required this.onExample,
     required this.onGallery,
@@ -4858,6 +4974,8 @@ class _CaptureLeftRail extends StatelessWidget {
 
   final bool hasUpload;
   final String? currentRoleId;
+  final WalkthroughCaptureMode captureMode;
+  final VoidCallback? onToggleMode;
   final VoidCallback onClose;
   final VoidCallback? onExample;
   final VoidCallback? onGallery;
@@ -4865,6 +4983,7 @@ class _CaptureLeftRail extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final demo = captureAngleDemoForRole(currentRoleId);
+    final isVideo = captureMode == WalkthroughCaptureMode.videoWalkthrough;
     return DecoratedBox(
       decoration: BoxDecoration(
         color: Colors.black.withValues(alpha: 0.24),
@@ -4880,6 +4999,12 @@ class _CaptureLeftRail extends StatelessWidget {
               tooltip: 'Close',
               icon: Icons.close,
               onPressed: onClose,
+            ),
+            const SizedBox(height: 10),
+            _GlassIconButton(
+              tooltip: isVideo ? 'Switch to 9-angle photos' : '3D Video Walkthrough',
+              icon: isVideo ? Icons.photo_camera_outlined : Icons.videocam_outlined,
+              onPressed: onToggleMode,
             ),
             const Spacer(),
             if (demo != null && onExample != null) ...[
@@ -5017,6 +5142,7 @@ class _CapturePreviewPane extends StatelessWidget {
     required this.instruction,
     required this.busy,
     required this.onRetry,
+    this.walkthroughOverlay,
   });
 
   final camera.CameraController? controller;
@@ -5026,6 +5152,7 @@ class _CapturePreviewPane extends StatelessWidget {
   final String instruction;
   final bool busy;
   final VoidCallback onRetry;
+  final Widget? walkthroughOverlay;
 
   @override
   Widget build(BuildContext context) {
@@ -5077,7 +5204,7 @@ class _CapturePreviewPane extends StatelessWidget {
             left: 18,
             right: 18,
             bottom: 12,
-            child: _CaptureCoach(busy: busy, text: instruction),
+            child: walkthroughOverlay ?? _CaptureCoach(busy: busy, text: instruction),
           ),
         ],
       ),

@@ -82,6 +82,33 @@ import {
   furnitureSizePriorForCategory,
   structuralFixtureSizePriorForCategory,
 } from './sizePriors.ts'
+import { SplatSceneManager } from './splatRenderer.ts'
+import {
+  alignPrimaryWallRotationY,
+  computeFloorLevelingFromPoints,
+  computeUniformMetricScale,
+  type CalibrationStep,
+} from './splatCalibration.ts'
+import {
+  WALKTHROUGH_EYE_HEIGHT_METERS,
+  WalkthroughController,
+  roomBoundsFromMetricSize,
+} from './walkthroughControls.ts'
+import {
+  findStyleVariant,
+  loadGlbFurnitureModel,
+  sampleRoomLightingWarmth,
+  styleVariantsForCategory,
+  type FurnitureStyleVariant,
+} from './realisticFurnitureCatalog.ts'
+import {
+  createSplatCalibrationUpdatedMessage,
+} from './bridge/editorBridge.ts'
+import {
+  isReconstructionMode,
+  type ReconstructionMode,
+  type Vector3Contract,
+} from '../../packages/spatialContracts.ts'
 
 export type EditorRuntimeMountOptions = {
   chrome?: 'full' | 'embedded'
@@ -196,6 +223,20 @@ app.innerHTML = `
       </div>
       <span class="state-pill measurement">${'drag/drop'}</span>
     </div>
+    <div class="left-tool-panel-header left-tool-panel-subhead">
+      <div>
+        <p class="eyebrow">${'Walkthrough style'}</p>
+        <h2>${'Furniture look'}</h2>
+      </div>
+    </div>
+    <div id="style-variant-picker" class="style-variant-picker" aria-label="${'Select furniture style for walkthrough'}">
+      <p class="style-picker-hint">${'Select a category below to pick a realistic finish, or load a custom .glb URL:'}</p>
+      <div id="style-variant-list" class="style-variant-list"></div>
+      <label class="custom-glb-row">
+        <span>${'Custom .glb URL (optional)'}</span>
+        <input id="custom-glb-url" type="url" placeholder="https://.../chair.glb" />
+      </label>
+    </div>
     <div class="object-catalog object-catalog-sidebar" aria-label="${'Drag furniture presets onto the canvas'}">
       ${furnitureCatalogMarkup}
     </div>
@@ -214,6 +255,44 @@ app.innerHTML = `
       <button id="view-2d" type="button" aria-label="${'Show 2D planning view'}" aria-pressed="true">2D</button>
       <button id="view-3d" type="button" aria-label="${'Show 3D inspection view'}" aria-pressed="false">3D</button>
       <button id="view-split" type="button" aria-label="${'Show split planning view'}" aria-pressed="false">Split</button>
+      <button id="view-walkthrough" type="button" aria-label="${'Show first-person walkthrough view'}" aria-pressed="false">Walk</button>
+    </div>
+    <div class="viewport-splat-toolbar" role="toolbar" aria-label="${'3D reconstruction mode and calibration'}">
+      <button type="button" data-reconstruction-mode="box_cad" aria-pressed="true">${'CAD'}</button>
+      <button type="button" data-reconstruction-mode="splat_immersive" aria-pressed="false">${'3DGS Room'}</button>
+      <button type="button" data-reconstruction-mode="hybrid_overlay" aria-pressed="false">${'Hybrid'}</button>
+      <button type="button" id="toggle-splat-calibration" aria-pressed="false">${'Calibrate 3DGS'}</button>
+    </div>
+    <div class="walkthrough-hud" id="walkthrough-hud" role="region" aria-label="${'Walkthrough controls'}" hidden>
+      <button type="button" id="walkthrough-lock-pointer">${'Mouse Look (WASD)'}</button>
+      <button type="button" id="walkthrough-reset-height">${'Eye 1.65 m'}</button>
+      <button type="button" data-walkthrough-step="forward" aria-label="${'Step forward'}">↑</button>
+      <button type="button" data-walkthrough-step="backward" aria-label="${'Step backward'}">↓</button>
+      <button type="button" data-walkthrough-step="left" aria-label="${'Strafe left'}">←</button>
+      <button type="button" data-walkthrough-step="right" aria-label="${'Strafe right'}">→</button>
+      <button type="button" data-walkthrough-turn="-25" aria-label="${'Turn left'}">⟲</button>
+      <button type="button" data-walkthrough-turn="25" aria-label="${'Turn right'}">⟳</button>
+      <select id="walkthrough-corner-select" aria-label="${'Teleport to room corner'}">
+        <option value="0">${'Front-Left Corner'}</option>
+        <option value="1">${'Front-Right Corner'}</option>
+        <option value="2">${'Back-Right Corner'}</option>
+        <option value="3">${'Back-Left Corner'}</option>
+        <option value="4">${'Room Center'}</option>
+      </select>
+    </div>
+    <div class="splat-calibration-hud" id="splat-calibration-hud" role="region" aria-label="${'3DGS metric calibration gizmo'}" hidden>
+      <strong id="splat-calibration-status">${'Step 1/3: Click 3 points on the floor'}</strong>
+      <div class="splat-calibration-actions">
+        <button type="button" data-calibration-step="floor_level">${'1. Floor (3 pts)'}</button>
+        <button type="button" data-calibration-step="wall_align">${'2. Wall (2 pts)'}</button>
+        <button type="button" data-calibration-step="metric_ruler">${'3. Ruler (2 pts)'}</button>
+        <label class="splat-ruler-length">
+          <span>${'Wall m'}</span>
+          <input id="splat-ruler-known-meters" type="number" min="0.5" max="30" step="0.05" value="4.20" />
+        </label>
+        <button type="button" id="splat-calibration-confirm">${'Confirm'}</button>
+        <button type="button" id="splat-calibration-reset">${'Reset'}</button>
+      </div>
     </div>
     <div class="canvas-toolbar" role="toolbar" aria-label="${'Canvas tools'}">
       <button type="button" data-camera-action="fit">${'Fit'}</button>
@@ -688,6 +767,31 @@ const furniturePlacementWarning = app.querySelector<HTMLElement>('#furniture-pla
 const view2dButton = app.querySelector<HTMLButtonElement>('#view-2d')
 const view3dButton = app.querySelector<HTMLButtonElement>('#view-3d')
 const viewSplitButton = app.querySelector<HTMLButtonElement>('#view-split')
+const viewWalkthroughButton = app.querySelector<HTMLButtonElement>('#view-walkthrough')
+const reconstructionModeButtons = Array.from(
+  app.querySelectorAll<HTMLButtonElement>('[data-reconstruction-mode]'),
+)
+const toggleSplatCalibrationButton = app.querySelector<HTMLButtonElement>('#toggle-splat-calibration')
+const walkthroughHudElement = app.querySelector<HTMLElement>('#walkthrough-hud')
+const walkthroughLockButton = app.querySelector<HTMLButtonElement>('#walkthrough-lock-pointer')
+const walkthroughResetHeightButton = app.querySelector<HTMLButtonElement>('#walkthrough-reset-height')
+const walkthroughStepButtons = Array.from(
+  app.querySelectorAll<HTMLButtonElement>('[data-walkthrough-step]'),
+)
+const walkthroughTurnButtons = Array.from(
+  app.querySelectorAll<HTMLButtonElement>('[data-walkthrough-turn]'),
+)
+const walkthroughCornerSelect = app.querySelector<HTMLSelectElement>('#walkthrough-corner-select')
+const splatCalibrationHudElement = app.querySelector<HTMLElement>('#splat-calibration-hud')
+const splatCalibrationStatusElement = app.querySelector<HTMLElement>('#splat-calibration-status')
+const calibrationStepButtons = Array.from(
+  app.querySelectorAll<HTMLButtonElement>('[data-calibration-step]'),
+)
+const splatRulerKnownMetersInput = app.querySelector<HTMLInputElement>('#splat-ruler-known-meters')
+const splatCalibrationConfirmButton = app.querySelector<HTMLButtonElement>('#splat-calibration-confirm')
+const splatCalibrationResetButton = app.querySelector<HTMLButtonElement>('#splat-calibration-reset')
+const styleVariantListElement = app.querySelector<HTMLElement>('#style-variant-list')
+const customGlbUrlInput = app.querySelector<HTMLInputElement>('#custom-glb-url')
 const topUndoButton = app.querySelector<HTMLButtonElement>('#top-undo')
 const topRedoButton = app.querySelector<HTMLButtonElement>('#top-redo')
 const saveLayoutButton = app.querySelector<HTMLButtonElement>('#save-layout')
@@ -910,6 +1014,7 @@ const furniturePlacementWarningElement = furniturePlacementWarning
 const view2dButtonElement = view2dButton
 const view3dButtonElement = view3dButton
 const viewSplitButtonElement = viewSplitButton
+const viewWalkthroughButtonElement = viewWalkthroughButton!
 const topUndoButtonElement = topUndoButton
 const topRedoButtonElement = topRedoButton
 const saveLayoutButtonElement = saveLayoutButton
@@ -941,13 +1046,60 @@ const fixtureEditButtonElements = fixtureEditButtons
 const renderer = new THREE.WebGLRenderer({ canvas: editorCanvas, antialias: true })
 renderer.setPixelRatio(window.devicePixelRatio)
 renderer.setClearColor(0x090a0c)
+renderer.shadowMap.enabled = true
+renderer.shadowMap.type = THREE.PCFSoftShadowMap
 
 const scene = new THREE.Scene()
 const camera = new THREE.PerspectiveCamera(42, 1, 0.1, 100)
 camera.position.set(3.5, 4, 5)
 camera.lookAt(0, 0, 0)
 
+const roomLighting = sampleRoomLightingWarmth('#d5c7b2')
+const ambientLight = new THREE.AmbientLight(roomLighting.ambientColorHex, roomLighting.ambientIntensity)
+const hemisphereLight = new THREE.HemisphereLight(
+  roomLighting.keyLightColorHex,
+  0x2c303a,
+  roomLighting.fillLightIntensity,
+)
+const directionalKeyLight = new THREE.DirectionalLight(
+  roomLighting.keyLightColorHex,
+  roomLighting.keyLightIntensity,
+)
+directionalKeyLight.position.set(2.5, 4.2, 2.2)
+directionalKeyLight.castShadow = true
+directionalKeyLight.shadow.mapSize.set(1024, 1024)
+scene.add(ambientLight, hemisphereLight, directionalKeyLight)
+
 let spatialModel: SpatialModel = defaultSpatialModel()
+
+const splatManager = new SplatSceneManager({
+  threeScene: scene,
+  renderer,
+  camera,
+})
+const walkthroughController = new WalkthroughController({
+  camera,
+  bounds: roomBoundsFromMetricSize(4.2, 3.6, 2.7),
+  domElement: editorCanvas,
+  onLockChanged: (locked) => {
+    if (walkthroughLockButton) {
+      walkthroughLockButton.textContent = locked ? 'Pointer Locked (Esc to exit)' : 'Mouse Look (WASD)'
+      walkthroughLockButton.setAttribute('aria-pressed', String(locked))
+    }
+  },
+  onEscapeFocusReturn: () => {
+    viewWalkthroughButtonElement.focus()
+    cameraStatusElement.textContent = `Walkthrough unlocked · standing eye height ${WALKTHROUGH_EYE_HEIGHT_METERS.toFixed(2)} m`
+  },
+})
+
+let activeCalibrationStep: CalibrationStep = 'idle'
+let calibrationFloorPicks: Vector3Contract[] = []
+let calibrationWallPicks: Vector3Contract[] = []
+let calibrationRulerPicks: Vector3Contract[] = []
+let selectedStyleVariants = new Map<FurnitureCategory, string>()
+let activeStyleCategory: FurnitureCategory = 'table'
+let lastFrameTimeMs = typeof performance !== 'undefined' ? performance.now() : 0
 
 const room = new THREE.Group()
 const floor = new THREE.Mesh(
@@ -956,6 +1108,7 @@ const floor = new THREE.Mesh(
     color: 0xd8c7a3,
     transparent: true,
     opacity: 0.14,
+    depthWrite: false,
     side: THREE.DoubleSide,
   }),
 )
@@ -986,6 +1139,7 @@ const wallMaterial = new THREE.MeshBasicMaterial({
   color: 0x5d6673,
   transparent: true,
   opacity: 0.24,
+  depthWrite: false,
   side: THREE.DoubleSide,
 })
 const wallGroup = new THREE.Group()
@@ -1056,7 +1210,7 @@ const cameraTarget = new THREE.Vector3()
 const reducedMotionMedia = window.matchMedia('(prefers-reduced-motion: reduce)')
 const colorSchemeMedia = window.matchMedia('(prefers-color-scheme: light)')
 
-type CameraDragMode = 'orbit' | 'pan'
+type CameraDragMode = 'orbit' | 'pan' | 'walkthrough_look'
 
 type EditorTool = 'select' | 'move' | 'furniture' | 'measure' | 'layers'
 
@@ -1186,16 +1340,28 @@ function resizeRenderer(): void {
   camera.aspect = width / Math.max(height, 1)
   camera.updateProjectionMatrix()
   viewportStatusElement.textContent = `${width} x ${height}px`
-  applyViewModeCamera()
+  if (spatialModel.viewMode === '2d') {
+    applyViewModeCamera()
+  }
 }
 
 function render(): void {
   if (!mounted) {
     return
   }
-  updateCameraTransition()
+  const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
+  const dt = Math.min(Math.max((now - lastFrameTimeMs) / 1000, 0), 0.1)
+  lastFrameTimeMs = now
+
+  if (spatialModel.viewMode === 'walkthrough') {
+    walkthroughController.step(dt)
+  } else {
+    updateCameraTransition()
+  }
   updateSelectedFurnitureOverlayPosition()
-  renderer.render(scene, camera)
+  if (!splatManager.updateAndRender()) {
+    renderer.render(scene, camera)
+  }
   animationFrame = requestAnimationFrame(render)
 }
 
@@ -1268,9 +1434,34 @@ function handleBridgeCommand(message: BridgeMessage): void {
     const viewMode = message.payload.viewMode
     if (viewMode === 'split') {
       setSplitViewMode()
-    } else if (viewMode === '2d' || viewMode === '3d') {
+    } else if (viewMode === '2d' || viewMode === '3d' || viewMode === 'walkthrough') {
       setViewMode(viewMode)
     }
+    respondToFlutter(message)
+    return
+  }
+
+  if (message.type === 'roomforge.splat.setMode') {
+    const mode = message.payload.reconstructionMode
+    if (isReconstructionMode(mode)) {
+      setReconstructionMode(mode)
+    }
+    respondToFlutter(message)
+    return
+  }
+
+  if (message.type === 'roomforge.splat.load') {
+    const url = stringPayloadValue(message.payload, 'splatAssetUrl')
+    const shellUrl = stringPayloadValue(message.payload, 'shellSplatAssetUrl')
+    const mode = message.payload.reconstructionMode
+    spatialModel = {
+      ...spatialModel,
+      ...(url ? { splatAssetUrl: url } : {}),
+      ...(shellUrl ? { shellSplatAssetUrl: shellUrl } : {}),
+      ...(isReconstructionMode(mode) ? { reconstructionMode: mode } : {}),
+    }
+    void syncSplatSceneFromModel()
+    updateSpatialStatus()
     respondToFlutter(message)
     return
   }
@@ -1438,6 +1629,111 @@ cleanupCallbacks.push(() => colorSchemeMedia.removeEventListener('change', apply
 view2dButtonElement.addEventListener('click', () => setViewMode('2d'))
 view3dButtonElement.addEventListener('click', () => setViewMode('3d'))
 viewSplitButtonElement.addEventListener('click', () => setSplitViewMode())
+viewWalkthroughButtonElement.addEventListener('click', () => setViewMode('walkthrough'))
+for (const button of reconstructionModeButtons) {
+  button.addEventListener('click', () => {
+    const mode = button.dataset.reconstructionMode
+    if (isReconstructionMode(mode)) {
+      setReconstructionMode(mode)
+    }
+  })
+}
+toggleSplatCalibrationButton?.addEventListener('click', () => {
+  if (!splatCalibrationHudElement) return
+  const nextHidden = !splatCalibrationHudElement.hidden
+  splatCalibrationHudElement.hidden = nextHidden
+  toggleSplatCalibrationButton.setAttribute('aria-pressed', String(!nextHidden))
+  if (!nextHidden && activeCalibrationStep === 'idle') {
+    setCalibrationStep('floor_level')
+  } else if (nextHidden) {
+    setCalibrationStep('idle')
+  }
+})
+walkthroughLockButton?.addEventListener('click', () => {
+  if (spatialModel.viewMode !== 'walkthrough') {
+    setViewMode('walkthrough')
+  }
+  walkthroughController.lockPointer()
+})
+walkthroughResetHeightButton?.addEventListener('click', () => {
+  walkthroughController.resetToStandingEyeHeight()
+  cameraStatusElement.textContent = `Walkthrough eye height locked at ${WALKTHROUGH_EYE_HEIGHT_METERS.toFixed(2)} m`
+})
+for (const button of walkthroughStepButtons) {
+  button.addEventListener('click', () => {
+    const dir = button.dataset.walkthroughStep
+    if (dir === 'forward' || dir === 'backward' || dir === 'left' || dir === 'right') {
+      walkthroughController.nudgeStep(dir)
+    }
+  })
+}
+for (const button of walkthroughTurnButtons) {
+  button.addEventListener('click', () => {
+    const deg = Number(button.dataset.walkthroughTurn)
+    if (Number.isFinite(deg)) {
+      walkthroughController.turnYawDegrees(deg)
+    }
+  })
+}
+walkthroughCornerSelect?.addEventListener('change', () => {
+  const index = Number(walkthroughCornerSelect.value)
+  if (Number.isFinite(index)) {
+    const preset = walkthroughController.teleportToCorner(index)
+    cameraStatusElement.textContent = `Teleported to ${preset.label}`
+  }
+})
+for (const button of calibrationStepButtons) {
+  button.addEventListener('click', () => {
+    const step = button.dataset.calibrationStep as CalibrationStep | undefined
+    if (step === 'floor_level' || step === 'wall_align' || step === 'metric_ruler') {
+      setCalibrationStep(step)
+    }
+  })
+}
+splatCalibrationConfirmButton?.addEventListener('click', () => {
+  const confirmed = {
+    ...spatialModel.splatCalibrationTransform,
+    confirmedByUser: true,
+    calibratedAt: new Date().toISOString(),
+  }
+  spatialModel = {
+    ...spatialModel,
+    hasUnsavedChanges: true,
+    splatCalibrationTransform: confirmed,
+  }
+  splatManager.updateCalibration(confirmed)
+  setCalibrationStep('complete')
+  if (splatCalibrationHudElement) splatCalibrationHudElement.hidden = true
+  toggleSplatCalibrationButton?.setAttribute('aria-pressed', 'false')
+  if (spatialModel.splatAssetUrl) {
+    postToParent(
+      createSplatCalibrationUpdatedMessage({
+        splatAssetUrl: spatialModel.splatAssetUrl,
+        shellSplatAssetUrl: spatialModel.shellSplatAssetUrl,
+        reconstructionMode: spatialModel.reconstructionMode,
+        splatCalibrationTransform: confirmed,
+        segmentedObjects: spatialModel.segmentedSplatObjects,
+      }),
+    )
+  }
+  emitSceneState('roomforge.splat.calibration.confirmed')
+})
+splatCalibrationResetButton?.addEventListener('click', () => {
+  calibrationFloorPicks = []
+  calibrationWallPicks = []
+  calibrationRulerPicks = []
+  const resetTransform = {
+    ...spatialModel.splatCalibrationTransform,
+    scale: 1,
+    rotationEuler: { x: 0, y: 0, z: 0 },
+    floorOffsetY: 0,
+    confirmedByUser: false,
+  }
+  spatialModel = { ...spatialModel, splatCalibrationTransform: resetTransform }
+  splatManager.updateCalibration(resetTransform)
+  setCalibrationStep('floor_level')
+})
+renderStyleVariantPicker(activeStyleCategory)
 topUndoButtonElement.addEventListener('click', () => restoreGeometryHistory('undo'))
 topRedoButtonElement.addEventListener('click', () => restoreGeometryHistory('redo'))
 saveLayoutButtonElement.addEventListener('click', () => saveLayoutFromEditor())
@@ -1508,7 +1804,14 @@ for (const button of furnitureCategoryButtons) {
   button.addEventListener('click', () => {
     const category = button.dataset.furnitureCategory
     if (isFurnitureCategory(category)) {
+      renderStyleVariantPicker(category)
       addFurniture(category)
+    }
+  })
+  button.addEventListener('mouseenter', () => {
+    const category = button.dataset.furnitureCategory
+    if (isFurnitureCategory(category)) {
+      renderStyleVariantPicker(category)
     }
   })
   button.addEventListener('dragstart', (event) => {
@@ -1779,8 +2082,34 @@ editorCanvas.addEventListener('drop', (event) => {
 })
 
 editorCanvas.addEventListener('pointerdown', (event) => {
+  if (activeCalibrationStep !== 'idle' && activeCalibrationStep !== 'complete') {
+    setPointerFromEvent(event)
+    const rawPick = splatManager.pickRawSplatPoint(pointer, 0)
+    if (rawPick) {
+      handleSplatCalibrationPick(rawPick)
+      event.preventDefault()
+      return
+    }
+  }
+
   if (activeEditorTool === 'measure' && spatialModel.viewMode === '2d' && !splitViewActive) {
     handleMeasurementPointerDown(event)
+    event.preventDefault()
+    return
+  }
+
+  if (spatialModel.viewMode === 'walkthrough') {
+    if (!walkthroughController.isPointerLocked) {
+      activeCameraDrag = {
+        pointerId: event.pointerId,
+        mode: 'walkthrough_look',
+        lastX: event.clientX,
+        lastY: event.clientY,
+      }
+      cameraTransition = null
+      cameraStatusElement.textContent = 'Looking around (drag or WASD)'
+      editorCanvas.setPointerCapture(event.pointerId)
+    }
     event.preventDefault()
     return
   }
@@ -1796,7 +2125,8 @@ editorCanvas.addEventListener('pointerdown', (event) => {
     return
   }
 
-  const intersections = raycaster.intersectObjects(cornerMeshes)
+  const intersections =
+    spatialModel.viewMode === '2d' && !splitViewActive ? raycaster.intersectObjects(cornerMeshes) : []
   if (activeEditorTool === 'select' && intersections.length > 0) {
     const cornerIndex = cornerMeshes.indexOf(intersections[0].object as THREE.Mesh)
     if (cornerIndex < 0) {
@@ -1882,7 +2212,9 @@ editorCanvas.addEventListener('pointermove', (event) => {
     const deltaY = event.clientY - activeCameraDrag.lastY
     activeCameraDrag.lastX = event.clientX
     activeCameraDrag.lastY = event.clientY
-    if (activeCameraDrag.mode === 'pan') {
+    if (activeCameraDrag.mode === 'walkthrough_look') {
+      walkthroughController.lookDelta(deltaX, deltaY)
+    } else if (activeCameraDrag.mode === 'pan') {
       panCamera(deltaX, deltaY)
     } else {
       orbitCamera(deltaX, deltaY)
@@ -1959,6 +2291,12 @@ editorCanvas.addEventListener('pointercancel', (event) => {
 editorCanvas.addEventListener(
   'wheel',
   (event) => {
+    if (spatialModel.viewMode === 'walkthrough') {
+      walkthroughController.nudgeStep(event.deltaY < 0 ? 'forward' : 'backward', 0.28)
+      cameraStatusElement.textContent = 'Walking through room'
+      event.preventDefault()
+      return
+    }
     zoomCamera(event.deltaY)
     cameraStatusElement.textContent =
       spatialModel.viewMode === '2d'
@@ -2215,6 +2553,21 @@ function applySpatialModel(): void {
   floor.geometry = new THREE.PlaneGeometry(width, depth)
   floor.position.set(0, 0, 0)
 
+  walkthroughController.setBounds(
+    roomBoundsFromMetricSize(width, depth, spatialModel.room.heightMeters),
+  )
+  if (spatialModel.viewMode === 'walkthrough') {
+    camera.fov = 70
+    camera.near = 0.05
+    camera.updateProjectionMatrix()
+    walkthroughController.enable(true)
+  } else {
+    walkthroughController.disable()
+    camera.fov = 42
+    camera.near = 0.1
+    camera.updateProjectionMatrix()
+  }
+
   confirmedPoints = spatialModel.room.floorPlan.metricGeometry.points.map((point) =>
     metricPointToScene(point.x, point.y, 0.02),
   )
@@ -2223,13 +2576,27 @@ function applySpatialModel(): void {
   rebuildStructuralFixtures()
   rebuildFurniture()
   rebuildPlanMeasurementOverlay()
+  void syncSplatSceneFromModel()
   applyViewModeCamera()
   updateSpatialStatus()
 }
 
 function setViewMode(viewMode: ViewMode): void {
   splitViewActive = false
+  if (viewMode !== 'walkthrough') {
+    walkthroughController.disable()
+  }
   spatialModel = { ...spatialModel, viewMode }
+  if (viewMode === 'walkthrough') {
+    camera.fov = 70
+    camera.near = 0.05
+    camera.updateProjectionMatrix()
+    walkthroughController.enable(true)
+  } else {
+    camera.fov = 42
+    camera.near = 0.1
+    camera.updateProjectionMatrix()
+  }
   syncEditorToolState()
   rebuildStructuralFixtures()
   rebuildFurniture()
@@ -2239,8 +2606,155 @@ function setViewMode(viewMode: ViewMode): void {
   emitSceneState('roomforge.view.changed')
 }
 
+function setReconstructionMode(mode: ReconstructionMode): void {
+  spatialModel = { ...spatialModel, reconstructionMode: mode }
+  splatManager.setMode(mode)
+  if (mode !== 'box_cad' && spatialModel.splatAssetUrl && !splatManager.hasLoadedSplat()) {
+    void syncSplatSceneFromModel()
+  }
+  if (mode === 'splat_immersive' && spatialModel.viewMode !== 'walkthrough') {
+    setViewMode('walkthrough')
+    return
+  }
+  applyLayerVisibility()
+  updateSpatialStatus()
+  emitSceneState('roomforge.splat.mode.changed')
+}
+
+async function syncSplatSceneFromModel(): Promise<void> {
+  if (spatialModel.splatAssetUrl && spatialModel.reconstructionMode !== 'box_cad') {
+    sceneStatusElement.textContent = 'Loading 3DGS room splats...'
+  }
+  await splatManager.syncScene({
+    splatAssetUrl: spatialModel.splatAssetUrl,
+    shellSplatAssetUrl: spatialModel.shellSplatAssetUrl,
+    reconstructionMode: spatialModel.reconstructionMode,
+    calibration: spatialModel.splatCalibrationTransform,
+    segmentedObjects: spatialModel.segmentedSplatObjects,
+  })
+  const splatStatus = splatManager.getStatus()
+  if (splatStatus.status === 'ready') {
+    sceneStatusElement.textContent = '3DGS room splats loaded.'
+  } else if (splatStatus.status === 'error') {
+    sceneStatusElement.textContent = `3DGS load error: ${splatStatus.error ?? 'unknown'}`
+  }
+  applyLayerVisibility()
+}
+
+function setCalibrationStep(step: CalibrationStep): void {
+  activeCalibrationStep = step
+  for (const button of calibrationStepButtons) {
+    button.classList.toggle('is-active', button.dataset.calibrationStep === step)
+  }
+  if (!splatCalibrationStatusElement) return
+  const messages: Record<CalibrationStep, string> = {
+    idle: 'Calibration idle.',
+    floor_level: `Step 1/3: Click 3 spread-out floor points (${calibrationFloorPicks.length}/3 picked).`,
+    wall_align: `Step 2/3: Click 2 points along a primary wall (${calibrationWallPicks.length}/2 picked).`,
+    metric_ruler: `Step 3/3: Click 2 ends of the known wall (${calibrationRulerPicks.length}/2 picked).`,
+    complete: `Calibrated: scale ${spatialModel.splatCalibrationTransform.scale.toFixed(3)}x · floor offset ${spatialModel.splatCalibrationTransform.floorOffsetY.toFixed(2)} m.`,
+  }
+  splatCalibrationStatusElement.textContent = messages[step]
+}
+
+function handleSplatCalibrationPick(rawPoint: Vector3Contract): void {
+  try {
+    if (activeCalibrationStep === 'floor_level') {
+      calibrationFloorPicks.push(rawPoint)
+      if (calibrationFloorPicks.length >= 3) {
+        const result = computeFloorLevelingFromPoints(
+          [calibrationFloorPicks[0], calibrationFloorPicks[1], calibrationFloorPicks[2]],
+          spatialModel.splatCalibrationTransform,
+        )
+        calibrationFloorPicks = []
+        spatialModel = { ...spatialModel, splatCalibrationTransform: result.transform }
+        splatManager.updateCalibration(result.transform)
+        setCalibrationStep('wall_align')
+        return
+      }
+      setCalibrationStep('floor_level')
+      return
+    }
+    if (activeCalibrationStep === 'wall_align') {
+      calibrationWallPicks.push(rawPoint)
+      if (calibrationWallPicks.length >= 2) {
+        const result = alignPrimaryWallRotationY(
+          calibrationWallPicks[0],
+          calibrationWallPicks[1],
+          'x',
+          spatialModel.splatCalibrationTransform,
+        )
+        calibrationWallPicks = []
+        spatialModel = { ...spatialModel, splatCalibrationTransform: result.transform }
+        splatManager.updateCalibration(result.transform)
+        setCalibrationStep('metric_ruler')
+        return
+      }
+      setCalibrationStep('wall_align')
+      return
+    }
+    if (activeCalibrationStep === 'metric_ruler') {
+      calibrationRulerPicks.push(rawPoint)
+      if (calibrationRulerPicks.length >= 2) {
+        const knownMeters = Number(splatRulerKnownMetersInput?.value ?? 4.2)
+        const result = computeUniformMetricScale(
+          calibrationRulerPicks[0],
+          calibrationRulerPicks[1],
+          knownMeters > 0 ? knownMeters : 4.2,
+          spatialModel.splatCalibrationTransform,
+        )
+        calibrationRulerPicks = []
+        spatialModel = { ...spatialModel, splatCalibrationTransform: result.transform }
+        splatManager.updateCalibration(result.transform)
+        setCalibrationStep('complete')
+        return
+      }
+      setCalibrationStep('metric_ruler')
+    }
+  } catch (error) {
+    if (splatCalibrationStatusElement) {
+      splatCalibrationStatusElement.textContent =
+        error instanceof Error ? error.message : String(error)
+    }
+  }
+}
+
+function renderStyleVariantPicker(category: FurnitureCategory): void {
+  activeStyleCategory = category
+  if (!styleVariantListElement) return
+  const variants = styleVariantsForCategory(category)
+  if (variants.length === 0) {
+    styleVariantListElement.innerHTML = `<span class="style-empty">Default ${category} model</span>`
+    return
+  }
+  const activeId = selectedStyleVariants.get(category) ?? variants[0].variantId
+  selectedStyleVariants.set(category, activeId)
+  styleVariantListElement.innerHTML = variants
+    .map(
+      (variant: FurnitureStyleVariant) => `
+      <button type="button" class="style-variant-chip${variant.variantId === activeId ? ' is-active' : ''}" data-style-variant-id="${variant.variantId}" data-style-category="${category}" aria-pressed="${variant.variantId === activeId}">
+        <span class="style-swatch" style="background:${variant.primaryColor};border-color:${variant.accentColor}"></span>
+        <span>${variant.styleName}</span>
+      </button>`,
+    )
+    .join('')
+  for (const btn of Array.from(styleVariantListElement.querySelectorAll<HTMLButtonElement>('[data-style-variant-id]'))) {
+    btn.addEventListener('click', () => {
+      const id = btn.dataset.styleVariantId
+      if (id) {
+        selectedStyleVariants.set(category, id)
+        renderStyleVariantPicker(category)
+      }
+    })
+  }
+}
+
 function setSplitViewMode(): void {
   splitViewActive = true
+  walkthroughController.disable()
+  camera.fov = 42
+  camera.near = 0.1
+  camera.updateProjectionMatrix()
   spatialModel = { ...spatialModel, viewMode: '3d' }
   syncEditorToolState()
   rebuildStructuralFixtures()
@@ -2256,6 +2770,10 @@ function applyViewModeCamera(): void {
   applyViewPresentation()
   if (spatialModel.viewMode === '2d') {
     queueCameraSnapshot(cameraSnapshotFor('top'), '2D top view', false)
+  } else if (spatialModel.viewMode === 'walkthrough') {
+    cameraTransition = null
+    walkthroughController.resetToStandingEyeHeight()
+    cameraStatusElement.textContent = `Walkthrough mode · eye height ${WALKTHROUGH_EYE_HEIGHT_METERS.toFixed(2)} m`
   } else if (splitViewActive) {
     queueCameraSnapshot(cameraSnapshotFor('corner'), 'Split inspection view', true)
   } else {
@@ -2414,18 +2932,33 @@ function syncLayerToggleButtons(): void {
 }
 
 function applyLayerVisibility(): void {
+  const is2dOrSplit = spatialModel.viewMode === '2d' || splitViewActive
+  const isImmersiveSplat =
+    spatialModel.reconstructionMode === 'splat_immersive' &&
+    !is2dOrSplit
+  const isHybridOverlay =
+    spatialModel.reconstructionMode === 'hybrid_overlay' &&
+    !is2dOrSplit
+
+  splatManager.setViewVisible(!is2dOrSplit)
+  floor.visible = !isImmersiveSplat && !isHybridOverlay
   furnitureGroup.visible = layerVisibility.furniture
-  fixtureGroup.visible = layerVisibility.fixtures
+  fixtureGroup.visible = layerVisibility.fixtures && !isImmersiveSplat
   measurementOverlayGroup.visible =
     spatialModel.viewMode === '2d' && layerVisibility.boundaries && activeEditorTool === 'measure'
-  candidateLine.visible = layerVisibility.lowConfidence
-  confirmedLine.visible = layerVisibility.boundaries
+  candidateLine.visible = layerVisibility.lowConfidence && !isImmersiveSplat
+  confirmedLine.visible = layerVisibility.boundaries && !isImmersiveSplat
   for (const corner of cornerMeshes) {
-    corner.visible = layerVisibility.boundaries
+    corner.visible = layerVisibility.boundaries && !isImmersiveSplat
   }
   selectionLine.visible =
-    layerVisibility.boundaries && spatialModel.selected?.objectId === spatialModel.room.objectId
-  wallGroup.visible = layerVisibility.boundaries && spatialModel.viewMode === '3d'
+    layerVisibility.boundaries &&
+    !isImmersiveSplat &&
+    spatialModel.selected?.objectId === spatialModel.room.objectId
+  wallGroup.visible =
+    layerVisibility.boundaries &&
+    (spatialModel.viewMode === '3d' || isHybridOverlay) &&
+    !isImmersiveSplat
 }
 
 function localizedLayerLabel(layer: CandidateLayer): string {
@@ -3145,7 +3678,7 @@ function tagSelectableObject(object: THREE.Object3D, objectId: string, objectTyp
 
 function setObjectOpacity(object: THREE.Object3D, opacity: number): void {
   object.traverse((child) => {
-    if (!(child instanceof THREE.Mesh)) {
+    if (!(child instanceof THREE.Mesh) || child.name === 'furniture.contactShadow') {
       return
     }
     const materials = Array.isArray(child.material) ? child.material : [child.material]
@@ -3278,32 +3811,82 @@ function rebuildFurniture(): void {
   furnitureOutlineObjects.length = 0
   furnitureRotateHandleObjects.length = 0
 
+  const isImmersiveSplat =
+    spatialModel.reconstructionMode === 'splat_immersive' &&
+    spatialModel.viewMode !== '2d' &&
+    !splitViewActive
+
+  if (spatialModel.segmentedSplatObjects.length > 0) {
+    const updatedSegments = spatialModel.segmentedSplatObjects.map((seg) => {
+      const linked = spatialModel.furniture.find((f) => f.objectId === seg.objectId)
+      if (!linked) {
+        return { ...seg, fallbackMode: 'hidden' as const }
+      }
+      const mapped = metricPointToScene(linked.position.x, linked.position.y, seg.originalCenterMeters.y)
+      return {
+        ...seg,
+        currentPositionMeters: { x: mapped.x, y: mapped.y, z: mapped.z },
+        rotationDegrees: linked.rotationDegrees,
+      }
+    })
+    spatialModel = { ...spatialModel, segmentedSplatObjects: updatedSegments }
+    splatManager.updateSegmentedObjects(updatedSegments)
+  }
+
   for (const item of spatialModel.furniture) {
+    const segmentedMatch = spatialModel.segmentedSplatObjects.find((seg) => seg.objectId === item.objectId)
+    if (isImmersiveSplat && segmentedMatch && segmentedMatch.fallbackMode === 'real_splat') {
+      continue
+    }
     const isSelected =
       spatialModel.selected?.objectType === 'furniture' &&
       spatialModel.selected.objectId === item.objectId
     const height = Math.max(item.size.heightMeters, 0.2)
-    const asset = spatialModel.viewMode === '2d' && !splitViewActive
+    const is2dPlan = spatialModel.viewMode === '2d' && !splitViewActive
+    const asset = is2dPlan
       ? createFurniturePlanSymbol(item, isSelected)
       : createRoomObjectAssetGroup({
           assetId: item.assetId,
           category: item.category,
+          styleVariantId: item.styleVariantId,
           dimensions: {
             x: item.size.widthMeters,
             y: height,
             z: item.size.depthMeters,
           },
         })
-    const position = metricPointToScene(item.position.x, item.position.y, 0.03)
+    const position = metricPointToScene(item.position.x, item.position.y, is2dPlan ? 0.03 : 0)
     asset.position.copy(position)
     asset.rotation.y = THREE.MathUtils.degToRad(item.rotationDegrees)
     asset.scale.set(item.flipX ? -1 : 1, 1, item.flipY ? -1 : 1)
     tagSelectableObject(asset, item.objectId, 'furniture')
-    setObjectOpacity(asset, spatialModel.viewMode === '2d' ? 0.94 : 0.92)
+    setObjectOpacity(asset, is2dPlan ? 0.94 : 1.0)
     furnitureGroup.add(asset)
     furnitureMeshes.set(item.objectId, asset)
 
-    if (isSelected) {
+    if (!is2dPlan && item.modelUrl) {
+      const glbDimensions = { x: item.size.widthMeters, y: height, z: item.size.depthMeters }
+      void loadGlbFurnitureModel(item.modelUrl, glbDimensions)
+        .then((glbGroup) => {
+          if (!mounted || !furnitureGroup.children.includes(asset)) {
+            disposeObject3D(glbGroup)
+            return
+          }
+          glbGroup.position.copy(asset.position)
+          glbGroup.rotation.copy(asset.rotation)
+          glbGroup.scale.copy(asset.scale)
+          tagSelectableObject(glbGroup, item.objectId, 'furniture')
+          furnitureGroup.remove(asset)
+          disposeObject3D(asset)
+          furnitureGroup.add(glbGroup)
+          furnitureMeshes.set(item.objectId, glbGroup)
+        })
+        .catch(() => {
+          // Keep procedural PBR fallback model if custom GLB fails to load
+        })
+    }
+
+    if (isSelected && spatialModel.viewMode !== 'walkthrough') {
       const tokens = selectionVisualTokens({ selected: true })
       const geometry = new THREE.BoxGeometry(item.size.widthMeters, height, item.size.depthMeters)
       const outline = new THREE.LineSegments(new THREE.EdgesGeometry(geometry), furnitureSelectionMaterial)
@@ -3797,9 +4380,19 @@ function updateSpatialStatus(): void {
   view2dButtonElement.setAttribute('aria-pressed', String(spatialModel.viewMode === '2d' && !splitViewActive))
   view3dButtonElement.setAttribute('aria-pressed', String(spatialModel.viewMode === '3d' && !splitViewActive))
   viewSplitButtonElement.setAttribute('aria-pressed', String(splitViewActive))
+  viewWalkthroughButtonElement.setAttribute('aria-pressed', String(spatialModel.viewMode === 'walkthrough' && !splitViewActive))
   view2dButtonElement.classList.toggle('is-active', spatialModel.viewMode === '2d' && !splitViewActive)
   view3dButtonElement.classList.toggle('is-active', spatialModel.viewMode === '3d' && !splitViewActive)
   viewSplitButtonElement.classList.toggle('is-active', splitViewActive)
+  viewWalkthroughButtonElement.classList.toggle('is-active', spatialModel.viewMode === 'walkthrough' && !splitViewActive)
+  if (walkthroughHudElement) {
+    walkthroughHudElement.hidden = spatialModel.viewMode !== 'walkthrough'
+  }
+  for (const button of reconstructionModeButtons) {
+    const active = button.dataset.reconstructionMode === spatialModel.reconstructionMode
+    button.setAttribute('aria-pressed', String(active))
+    button.classList.toggle('is-active', active)
+  }
   applyLayerVisibility()
   updateOutlineValidityPanel()
   updateScaleCalibrationPanel()
@@ -4326,6 +4919,13 @@ function spatialModelPayload(): Record<string, unknown> {
     coordinateSpace: spatialModel.coordinateSpace,
     unit: spatialModel.unit,
     viewMode: spatialModel.viewMode,
+    reconstructionMode: spatialModel.reconstructionMode,
+    ...(spatialModel.splatAssetUrl ? { splatAssetUrl: spatialModel.splatAssetUrl } : {}),
+    ...(spatialModel.shellSplatAssetUrl ? { shellSplatAssetUrl: spatialModel.shellSplatAssetUrl } : {}),
+    splatCalibrationTransform: spatialModel.splatCalibrationTransform,
+    ...(spatialModel.segmentedSplatObjects.length > 0
+      ? { segmentedSplatObjects: spatialModel.segmentedSplatObjects }
+      : {}),
     splitViewActive,
     layerVisibility: { ...layerVisibility },
     canvasToggleState: { ...canvasToggleState },
@@ -4348,12 +4948,29 @@ function addFurniture(category: FurnitureCategory, position?: { x: number; y: nu
     id: `furniture-${category}-${Date.now()}-${furnitureIdCounter}`,
     model: spatialModel,
   })
-  const item = position
+  const chosenVariantId = selectedStyleVariants.get(category)
+  const chosenVariant = findStyleVariant(chosenVariantId)
+  const customGlbUrl = customGlbUrlInput?.value.trim()
+  const styledDefaults = chosenVariant
     ? {
         ...defaults,
-        position: snappedFurniturePosition(defaults, position),
+        assetId: chosenVariant.assetId,
+        styleVariantId: chosenVariant.variantId,
+        label: chosenVariant.styleName,
+        color: chosenVariant.primaryColor,
+        size: { ...chosenVariant.defaultDimensionsMeters },
+        ...(customGlbUrl ? { modelUrl: customGlbUrl } : chosenVariant.modelUrl ? { modelUrl: chosenVariant.modelUrl } : {}),
       }
-    : defaults
+    : {
+        ...defaults,
+        ...(customGlbUrl ? { modelUrl: customGlbUrl } : {}),
+      }
+  const item = position
+    ? {
+        ...styledDefaults,
+        position: snappedFurniturePosition(styledDefaults, position),
+      }
+    : styledDefaults
   spatialModel = addFurnitureToModel(spatialModel, item)
   rebuildFurniture()
   rebuildPlanMeasurementOverlay()
@@ -4958,8 +5575,12 @@ function localizedFixtureLabel(item: StructuralFixtureObject): string {
 
 function applyCameraAction(action: CameraAction): void {
   if (spatialModel.viewMode !== '3d') {
+    walkthroughController.disable()
+    camera.fov = 42
+    camera.near = 0.1
+    camera.updateProjectionMatrix()
     spatialModel = { ...spatialModel, viewMode: '3d' }
-    wallGroup.visible = true
+    applyLayerVisibility()
     updateSpatialStatus()
   }
   queueCameraSnapshot(cameraSnapshotFor(action), cameraLabelFor(action), true)
@@ -5683,6 +6304,8 @@ function setPointerFromEvent(event: MouseEvent | PointerEvent | DragEvent): void
       }
       worker?.terminate()
       sceneUnderstandingWorker?.terminate()
+      walkthroughController.dispose()
+      void splatManager.dispose()
       renderer.dispose()
       scene.traverse((object: THREE.Object3D) => {
         if (object instanceof THREE.Mesh) {

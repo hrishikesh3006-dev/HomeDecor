@@ -1,4 +1,4 @@
-import { Camera, Ruler, Save, Plus, RotateCcw, Smartphone, Trash2, Upload } from 'lucide-react'
+import { Camera, Ruler, Save, Plus, RotateCcw, Smartphone, Sparkles, Trash2, Upload, Video } from 'lucide-react'
 import {
   collection,
   getFirestore,
@@ -20,6 +20,13 @@ import { demoProjectId } from '../../lib/routes'
 import { routes } from '../../lib/routes'
 import { useAuth } from '../auth/AuthProvider'
 import { projectHasCompleteSourceCapture, sourceDirections, type SourceDirection } from '../projects/projectData'
+import { defaultSplatCalibrationTransform } from '../../../../packages/spatialContracts.ts'
+import {
+  saveLocalProjectSplatScene,
+  startGpu3dgsReconstruction,
+  validateWalkthroughVideoFile,
+  type WalkthroughVideoCheckResult,
+} from '../reconstruction/gpuWorkerClient'
 import {
   createProjectReconstructionJob,
   saveProjectRoomDimensions,
@@ -93,8 +100,15 @@ export function SourceImagesPage() {
   const [mobileHandoffOpen, setMobileHandoffOpen] = useState(false)
   const [reconstructionQueued, setReconstructionQueued] = useState(false)
   const [reconstructionError, setReconstructionError] = useState<string | null>(null)
+  const [walkthroughVideoFile, setWalkthroughVideoFile] = useState<File | null>(null)
+  const [walkthroughCheck, setWalkthroughCheck] = useState<WalkthroughVideoCheckResult | null>(null)
+  const [walkthroughMockMode, setWalkthroughMockMode] = useState(false)
+  const [walkthroughUploading, setWalkthroughUploading] = useState(false)
+  const [walkthroughError, setWalkthroughError] = useState<string | null>(null)
   const sourceInputRef = useRef<HTMLInputElement | null>(null)
   const extraInputRef = useRef<HTMLInputElement | null>(null)
+  const walkthroughVideoInputRef = useRef<HTMLInputElement | null>(null)
+  const splatFileInputRef = useRef<HTMLInputElement | null>(null)
 
   useEffect(() => {
     if (!project) {
@@ -263,6 +277,58 @@ export function SourceImagesPage() {
       setReconstructionQueued(false)
       setReconstructionError(error instanceof Error ? error.message : String(error))
     }
+  }
+
+  async function handleWalkthroughVideoSelect(files: FileList | null) {
+    const file = files?.[0] ?? null
+    setWalkthroughError(null)
+    setWalkthroughVideoFile(file)
+    if (!file) {
+      setWalkthroughCheck(null)
+      return
+    }
+    const result = await validateWalkthroughVideoFile(file)
+    setWalkthroughCheck(result)
+    if (!result.valid) {
+      setWalkthroughError(result.warnings[0] ?? 'Unsupported walkthrough file.')
+    }
+  }
+
+  async function start3dgsScan() {
+    if (!project || !walkthroughVideoFile) return
+    const dims = parsedRoomDimensions ?? { widthM: 4.2, depthM: 3.6, heightM: 2.7 }
+    setWalkthroughUploading(true)
+    setWalkthroughError(null)
+    try {
+      const created = await startGpu3dgsReconstruction({
+        projectId: project.id,
+        file: walkthroughVideoFile,
+        roomLengthM: dims.depthM,
+        roomWidthM: dims.widthM,
+        ceilingHeightM: dims.heightM,
+        mock: walkthroughMockMode ? true : undefined,
+      })
+      navigate(`${routes.status(project.id)}?mode=3dgs&job=${encodeURIComponent(created.job_id)}`)
+    } catch (err) {
+      setWalkthroughError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setWalkthroughUploading(false)
+    }
+  }
+
+  function handleLocalSplatImport(files: FileList | null) {
+    const file = files?.[0]
+    if (!file || !project) return
+    const blobUrl = URL.createObjectURL(file)
+    const lower = file.name.toLowerCase()
+    const format = lower.endsWith('.ksplat') ? 'ksplat' : lower.endsWith('.splat') ? 'splat' : 'ply'
+    saveLocalProjectSplatScene(project.id, {
+      splatAssetUrl: blobUrl,
+      splatFormat: format,
+      reconstructionMode: 'splat_immersive',
+      splatCalibrationTransform: defaultSplatCalibrationTransform(),
+    })
+    navigate(routes.editor(project.id))
   }
 
   function updateRoomDimensionDraft(key: keyof RoomDimensionDraft, value: string) {
@@ -467,6 +533,81 @@ export function SourceImagesPage() {
               <p className="source-room-dimensions-error">
                 {roomDimensionError ?? roomDimensionsState.error}
               </p>
+            )}
+          </article>
+
+          <article className="summary-card source-room-dimensions-card" aria-label="3D Room Scan Video Walkthrough">
+            <header>
+              <span><Video size={18} /></span>
+              <div>
+                <h2>3D Room Scan (Video Walkthrough)</h2>
+                <p>Reconstruct your actual room bar-for-bar with local RTX 4050 3D Gaussian Splatting.</p>
+              </div>
+            </header>
+            <ul className="source-tips-list">
+              <li>Record <strong>30–45 s</strong> slow walk with lights on &amp; <strong>75%+ overlap</strong>.</li>
+              <li>Avoid rapid turns; walk an arc around beds, desks, and chairs you plan to move.</li>
+            </ul>
+            <input
+              ref={walkthroughVideoInputRef}
+              hidden
+              type="file"
+              accept="video/mp4,video/quicktime,.mp4,.mov,.zip"
+              onChange={(event) => void handleWalkthroughVideoSelect(event.currentTarget.files)}
+            />
+            <input
+              ref={splatFileInputRef}
+              hidden
+              type="file"
+              accept=".ply,.splat,.ksplat"
+              onChange={(event) => handleLocalSplatImport(event.currentTarget.files)}
+            />
+            <div className="source-room-dimensions-actions">
+              <button
+                className="rf-btn"
+                type="button"
+                onClick={() => walkthroughVideoInputRef.current?.click()}
+              >
+                <Upload size={14} />
+                {walkthroughVideoFile ? walkthroughVideoFile.name : 'Select .mp4 / .mov / .zip'}
+              </button>
+              <button
+                className="rf-btn"
+                type="button"
+                onClick={() => splatFileInputRef.current?.click()}
+              >
+                <Sparkles size={14} />
+                Import .ply / .splat
+              </button>
+            </div>
+            {walkthroughCheck && (
+              <p className="source-room-dimensions-note">
+                {walkthroughCheck.durationSeconds ? `${walkthroughCheck.durationSeconds.toFixed(1)} s` : 'Ready'}
+                {walkthroughCheck.widthPx && walkthroughCheck.heightPx
+                  ? ` · ${walkthroughCheck.widthPx}x${walkthroughCheck.heightPx}`
+                  : ''}
+                {walkthroughCheck.warnings.length > 0 ? ` — ${walkthroughCheck.warnings[0]}` : ' · Looks sharp for 3DGS'}
+              </p>
+            )}
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
+              <input
+                type="checkbox"
+                checked={walkthroughMockMode}
+                onChange={(event) => setWalkthroughMockMode(event.currentTarget.checked)}
+              />
+              <span>Fast local --mock test scan (instant sample .ply)</span>
+            </label>
+            <button
+              className="rf-btn rf-btn--primary"
+              type="button"
+              disabled={!walkthroughVideoFile || walkthroughUploading || walkthroughCheck?.valid === false}
+              onClick={() => void start3dgsScan()}
+            >
+              <Video size={15} />
+              {walkthroughUploading ? 'Uploading to GPU worker...' : 'Start 3DGS Room Scan'}
+            </button>
+            {walkthroughError && (
+              <p className="source-room-dimensions-error">{walkthroughError}</p>
             )}
           </article>
           <article className="summary-card">

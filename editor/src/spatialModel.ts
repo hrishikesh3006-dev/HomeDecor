@@ -1,6 +1,15 @@
-import type { BridgePayload } from './bridge'
+import {
+  extractSplatBridgeState,
+  type BridgePayload,
+} from './bridge/editorBridge.ts'
+import {
+  defaultSplatCalibrationTransform,
+  type ReconstructionMode,
+  type SegmentedSplatObject,
+  type SplatCalibrationTransform,
+} from '../../packages/spatialContracts.ts'
 
-export type ViewMode = '2d' | '3d'
+export type ViewMode = '2d' | '3d' | 'walkthrough'
 
 export type MeterPoint = {
   x: number
@@ -48,6 +57,8 @@ export type FurnitureObject = {
   category: FurnitureCategory
   candidateId?: string
   assetId?: string
+  styleVariantId?: string
+  modelUrl?: string
   source?: 'catalog' | 'cv_candidate'
   label: string
   size: {
@@ -131,6 +142,11 @@ export type SpatialModel = {
   coordinateSpace: 'meters'
   unit: 'meters'
   viewMode: ViewMode
+  reconstructionMode: ReconstructionMode
+  splatAssetUrl?: string
+  shellSplatAssetUrl?: string
+  splatCalibrationTransform: SplatCalibrationTransform
+  segmentedSplatObjects: SegmentedSplatObject[]
   selected: SpatialSelection
   hasUnsavedChanges: boolean
   scale: {
@@ -162,6 +178,9 @@ export function defaultSpatialModel(): SpatialModel {
     coordinateSpace: 'meters',
     unit: 'meters',
     viewMode: '2d',
+    reconstructionMode: 'box_cad',
+    splatCalibrationTransform: defaultSplatCalibrationTransform(),
+    segmentedSplatObjects: [],
     selected: { objectId: 'room-shell', objectType: 'room' },
     hasUnsavedChanges: false,
     scale: { metersPerSceneUnit: 1 },
@@ -194,6 +213,7 @@ export function spatialModelFromBridgePayload(payload: BridgePayload): SpatialMo
   const fallback = defaultSpatialModel()
   const scene = recordValue(payload.scene)
   const layers = sceneObjectLayersFromPayload(payload, scene)
+  const splatState = extractSplatBridgeState(payload)
   const room = recordValue(scene.room ?? payload.room)
   const floorPlan = recordValue(room.floorPlan ?? payload.floorPlan)
   const metricGeometry = recordValue(floorPlan.metricGeometry ?? payload.metricGeometry)
@@ -210,12 +230,21 @@ export function spatialModelFromBridgePayload(payload: BridgePayload): SpatialMo
     }))
     .filter((point) => Number.isFinite(point.x) && Number.isFinite(point.y))
 
+  const splatFields = {
+    reconstructionMode: splatState.reconstructionMode,
+    ...(splatState.splatAssetUrl ? { splatAssetUrl: splatState.splatAssetUrl } : {}),
+    ...(splatState.shellSplatAssetUrl ? { shellSplatAssetUrl: splatState.shellSplatAssetUrl } : {}),
+    splatCalibrationTransform: splatState.splatCalibrationTransform,
+    segmentedSplatObjects: splatState.segmentedObjects,
+  }
+
   if (metricGeometry.coordinateSpace !== 'meters' || !points || points.length < 3) {
-    return { ...fallback, ...layers }
+    return { ...fallback, ...splatFields, ...layers }
   }
 
   return {
     ...fallback,
+    ...splatFields,
     sceneId: stringValue(scene.sceneId ?? payload.sceneId, fallback.sceneId),
     viewMode: viewModeValue(scene.viewMode ?? payload.viewMode, fallback.viewMode),
     hasUnsavedChanges: booleanValue(
@@ -295,7 +324,7 @@ function booleanValue(value: unknown, fallback: boolean): boolean {
 }
 
 function viewModeValue(value: unknown, fallback: ViewMode): ViewMode {
-  return value === '2d' || value === '3d' ? value : fallback
+  return value === '2d' || value === '3d' || value === 'walkthrough' ? value : fallback
 }
 
 function selectionValue(value: unknown): SpatialSelection {
@@ -498,6 +527,8 @@ function furnitureValue(value: unknown): FurnitureObject | null {
     locked: booleanValue(record.locked, false),
     candidateId: optionalStringValue(record.candidateId),
     assetId: optionalStringValue(record.assetId),
+    styleVariantId: optionalStringValue(record.styleVariantId),
+    modelUrl: optionalStringValue(record.modelUrl),
     source: furnitureSourceValue(record.source),
   }
 }
